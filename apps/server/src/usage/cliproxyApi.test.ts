@@ -100,7 +100,8 @@ function fixture(
         return HttpClientResponse.fromWeb(request, options.quota!(body!));
       }
       expect(path).toMatch(/\/v0\/management\/api-call$/);
-      expect(body?.header?.Authorization).toBe("Bearer $TOKEN$");
+      if (!body?.url?.endsWith("/GetUserStatus"))
+        expect(body?.header?.Authorization).toBe("Bearer $TOKEN$");
       const upstream = options.upstream?.(body!) ?? {
         status: 200,
         body: body?.url?.endsWith("/consume")
@@ -318,13 +319,79 @@ describe("CLIProxyAPI quota fetch", () => {
           { ...go, supports_quota: false },
           { ...cursor, quota_provider: "opencode-go" },
           { ...cursor, id: "disabled.json", auth_index: "d", disabled: true },
+          { id: "meta.json", auth_index: "m", provider: "meta", supports_quota: false },
+          { id: "empty.json", auth_index: "a", provider: "antigravity", project_id: " " },
         ],
       });
       expect(yield* (yield* test.api).readAccounts(config)).toEqual({
         accounts: [],
-        unreadProviders: ["cursor", "opencode-go"],
+        unreadProviders: ["antigravity", "cursor", "meta", "opencode-go"],
       });
       expect(test.requests).toEqual([{ path: "/v0/management/auth-files" }]);
+    }),
+  );
+
+  it.effect("reads Muse session and weekly usage only through the advertised meta quota", () =>
+    Effect.gen(function* () {
+      const test = fixture({
+        accounts: [
+          {
+            id: "meta.json",
+            auth_index: "m",
+            provider: "meta",
+            supports_quota: true,
+            email: "muse@example.com",
+          },
+        ],
+        quota: () =>
+          Response.json({
+            subscription: { plan: "Muse Pro" },
+            groups: [
+              {
+                displayName: "Muse",
+                buckets: [
+                  {
+                    window: "session",
+                    remainingFraction: 0.875,
+                    resetTime: "2026-12-20T11:00:00Z",
+                  },
+                  { window: "weekly", remainingFraction: 0.5, resetTime: "2026-12-24T14:45:30Z" },
+                ],
+              },
+            ],
+          }),
+      });
+      const { accounts: result } = yield* (yield* test.api).readAccounts(config);
+      expect(result).toMatchObject([
+        {
+          id: "meta.json",
+          driver: "muse",
+          plan: "Muse Pro",
+          email: "muse@example.com",
+          usageLimits: {
+            windows: [
+              {
+                id: "session",
+                kind: "session",
+                label: "Session",
+                usedPercent: 12.5,
+                resetsAt: "2026-12-20T11:00:00.000Z",
+              },
+              {
+                id: "weekly",
+                kind: "weekly",
+                label: "Weekly",
+                usedPercent: 50,
+                resetsAt: "2026-12-24T14:45:30.000Z",
+                windowDurationMins: 10080,
+              },
+            ],
+          },
+        },
+      ]);
+      expect(test.requests.filter(({ body }) => body)).toEqual([
+        { path: "/v0/management/quota/fetch", body: { auth_index: "m", provider: "meta" } },
+      ]);
     }),
   );
 
@@ -381,6 +448,193 @@ describe("CLIProxyAPI quota fetch", () => {
 });
 
 describe("CLIProxyAPI built-in management API", () => {
+  it.effect("reads Devin daily and weekly allowances with the hub's body substitution", () =>
+    Effect.gen(function* () {
+      const test = fixture({
+        accounts: [
+          { id: "devin.json", auth_index: "d", provider: "devin", email: "devin@example.com" },
+        ],
+        upstream: () => ({
+          status: 200,
+          body: {
+            userStatus: {
+              planStatus: {
+                planInfo: { planName: "Pro" },
+                dailyQuotaRemainingPercent: 99,
+                weeklyQuotaRemainingPercent: 100,
+                dailyQuotaResetAtUnix: "1797753600",
+                weeklyQuotaResetAtUnix: "1797753600",
+              },
+            },
+          },
+        }),
+      });
+      const { accounts: result } = yield* (yield* test.api).readAccounts(config);
+      expect(result).toMatchObject([
+        {
+          driver: "devin",
+          email: "devin@example.com",
+          plan: "Pro",
+          usageLimits: {
+            windows: [
+              {
+                id: "weekly",
+                kind: "weekly",
+                label: "Weekly",
+                usedPercent: 0,
+                resetsAt: "2026-12-20T08:00:00.000Z",
+                windowDurationMins: 10080,
+              },
+              {
+                id: "daily",
+                kind: "other",
+                label: "Daily",
+                usedPercent: 1,
+                resetsAt: "2026-12-20T08:00:00.000Z",
+                windowDurationMins: 1440,
+              },
+            ],
+          },
+        },
+      ]);
+      const calls = test.requests.filter(({ body }) => body);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.body).toEqual({
+        auth_index: "d",
+        method: "POST",
+        url: "https://server.codeium.com/exa.seat_management_pb.SeatManagementService/GetUserStatus",
+        header: { "Content-Type": "application/json", "Connect-Protocol-Version": "1" },
+        data: encodeJson({
+          metadata: {
+            ideName: "chisel",
+            ideVersion: "3000.15.14",
+            apiKey: "$TOKEN$",
+            locale: "en",
+            os: "darwin",
+            extensionVersion: "3000.15.14",
+            clientName: "chisel",
+          },
+        }),
+      });
+    }),
+  );
+
+  it.effect("rejects unusable Devin percentages and non-second reset values", () =>
+    Effect.gen(function* () {
+      const test = fixture({
+        accounts: [{ id: "devin.json", auth_index: "d", provider: "devin" }],
+        upstream: () => ({
+          status: 200,
+          body: {
+            userStatus: {
+              planStatus: {
+                dailyQuotaRemainingPercent: 101,
+                weeklyQuotaRemainingPercent: 50,
+                dailyQuotaResetAtUnix: "1797753600",
+                weeklyQuotaResetAtUnix: "1797753600000",
+              },
+            },
+          },
+        }),
+      });
+      const { accounts: result } = yield* (yield* test.api).readAccounts(config);
+      expect(result[0]?.usageLimits).toMatchObject({
+        windows: [],
+        unavailable: { reason: "probeFailed" },
+      });
+    }),
+  );
+
+  it.effect("keeps Antigravity's project and both model families separate", () =>
+    Effect.gen(function* () {
+      const resetTime = "2026-12-26T21:46:31Z";
+      const resetsAt = "2026-12-26T21:46:31.000Z";
+      const test = fixture({
+        accounts: [
+          { id: "agy.json", auth_index: "a", provider: "antigravity", project_id: "cloud-project" },
+          { id: "other.json", auth_index: "b", provider: "antigravity" },
+        ],
+        upstream: () => ({
+          status: 200,
+          body: {
+            groups: [
+              {
+                displayName: "Gemini Models",
+                buckets: [
+                  { window: "5h", remainingFraction: 0.92108566, resetTime },
+                  { window: "weekly", remainingFraction: 0.5, resetTime },
+                ],
+              },
+              {
+                displayName: "Claude and GPT models",
+                buckets: [
+                  { window: "5h", remainingFraction: 1, resetTime: "1970-01-01T00:00:00Z" },
+                  { window: "weekly", remainingFraction: 0, resetTime },
+                ],
+              },
+              {
+                displayName: "Other",
+                buckets: [{ window: "5h", remainingFraction: 0.25, resetTime }],
+              },
+            ],
+          },
+        }),
+      });
+      const { accounts: result, unreadProviders } = yield* (yield* test.api).readAccounts(config);
+      expect(unreadProviders).toEqual(["antigravity"]);
+      expect(result).toMatchObject([{ id: "agy.json", driver: "antigravity" }]);
+      expect(result[0]?.usageLimits.windows).toEqual([
+        {
+          id: "gemini-5h",
+          kind: "session",
+          label: "Session",
+          usedPercent: expect.closeTo(7.891434, 6),
+          resetsAt,
+          windowDurationMins: 300,
+        },
+        {
+          id: "gemini-weekly",
+          kind: "weekly",
+          label: "Weekly",
+          usedPercent: 50,
+          resetsAt,
+          windowDurationMins: 10080,
+        },
+        {
+          id: "3p-5h",
+          kind: "session",
+          label: "Claude and GPT session",
+          usedPercent: 0,
+          windowDurationMins: 300,
+        },
+        {
+          id: "3p-weekly",
+          kind: "weekly",
+          label: "Claude and GPT weekly",
+          usedPercent: 100,
+          resetsAt,
+          windowDurationMins: 10080,
+        },
+      ]);
+      expect(test.requests.filter(({ body }) => body)).toEqual([
+        {
+          path: "/v0/management/api-call",
+          body: {
+            auth_index: "a",
+            method: "POST",
+            url: "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+            header: {
+              Authorization: "Bearer $TOKEN$",
+              "Content-Type": "application/json",
+              "User-Agent": "antigravity/hub/2.23.0 darwin/arm64",
+            },
+            data: encodeJson({ project: "cloud-project" }),
+          },
+        },
+      ]);
+    }),
+  );
+
   it.effect(
     "reads both accounts and their earliest unexpired credits without plugin endpoints",
     () =>

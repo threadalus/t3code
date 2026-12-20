@@ -2,13 +2,14 @@ import {
   ForwardCompatibleArray,
   ForwardCompatibleOptional,
   ProviderDriverKind,
+  TrimmedNonEmptyString,
   UsageLimitSourceError,
   type ProviderConsumeResetCreditResult,
   type ServerProviderUsageWindow,
   type UsageLimitSourceAccount,
   type UsageLimitSourceConfig,
 } from "@t3tools/contracts";
-import { CURSOR_USAGE_WINDOWS } from "@t3tools/shared/usageLimits";
+import { CURSOR_USAGE_WINDOWS, sortUsageWindows } from "@t3tools/shared/usageLimits";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Digest from "effect/crypto/Digest";
@@ -47,6 +48,7 @@ const AuthFile = Schema.Struct({
   provider: Schema.String,
   supports_quota: ForwardCompatibleOptional(Schema.Boolean),
   quota_provider: ForwardCompatibleOptional(Schema.String),
+  project_id: ForwardCompatibleOptional(TrimmedNonEmptyString),
   email: Schema.optional(Schema.String),
   disabled: Schema.optional(Schema.Boolean),
   id_token: Schema.optional(
@@ -82,6 +84,26 @@ const decodeQuota = Schema.decodeUnknownEffect(
   }),
 );
 const UNSUPPORTED_QUOTA = Symbol("unsupportedQuota");
+const decodeAntigravityQuota = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Struct({ groups: QuotaGroups })),
+);
+const RemainingPercent = Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 100 }));
+const UnixSeconds = Schema.String.check(Schema.isPattern(/^[1-9]\d{0,9}$/u));
+const decodeDevinUsage = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      userStatus: Schema.Struct({
+        planStatus: Schema.Struct({
+          planInfo: Schema.optional(Schema.Struct({ planName: Schema.optional(Schema.String) })),
+          dailyQuotaRemainingPercent: ForwardCompatibleOptional(RemainingPercent),
+          weeklyQuotaRemainingPercent: ForwardCompatibleOptional(RemainingPercent),
+          dailyQuotaResetAtUnix: ForwardCompatibleOptional(UnixSeconds),
+          weeklyQuotaResetAtUnix: ForwardCompatibleOptional(UnixSeconds),
+        }),
+      }),
+    }),
+  ),
+);
 const CodexWindow = Schema.Struct({
   used_percent: Schema.Number,
   reset_at: Schema.optional(Schema.NullOr(Schema.Number)),
@@ -298,26 +320,41 @@ const listedIdentity = (account: AuthFile) => ({
 
 function quotaLimits(
   groups: typeof QuotaGroups.Type,
-  definitions: QuotaProvider["windows"],
   checkedAt: string,
+  resolveWindow: (group: string, window: string) => QuotaWindow | undefined,
 ) {
   const windows = new Map<string, ServerProviderUsageWindow>();
   for (const group of groups) {
     for (const bucket of group.buckets) {
-      const window = definitions.get(bucket.window);
+      const window = resolveWindow(group.displayName, bucket.window);
       if (!window) continue;
       const reset = parsePeriodBoundary(bucket.resetTime);
-      if (!Number.isFinite(reset)) continue;
+      if (!Number.isFinite(reset) || reset < 0) continue;
       windows.set(window.id, {
         ...window,
         usedPercent: 100 - bucket.remainingFraction * 100,
-        resetsAt: DateTime.formatIso(DateTime.makeUnsafe(reset)),
+        // Antigravity reports the Unix epoch before a window has started.
+        ...(reset > 0 ? { resetsAt: DateTime.formatIso(DateTime.makeUnsafe(reset)) } : {}),
       });
     }
   }
   return windows.size > 0
     ? makeUsageLimits({ checkedAt, windows: windows.values() })
     : makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" });
+}
+
+const ANTIGRAVITY_DRIVER = ProviderDriverKind.make("antigravity");
+function antigravityWindow(group: string, window: string): QuotaWindow | undefined {
+  const gemini = group === "Gemini Models";
+  if (!gemini && group !== "Claude and GPT models") return undefined;
+  if (window !== "5h" && window !== "weekly") return undefined;
+  const kind = window === "5h" ? "session" : "weekly";
+  return {
+    id: `${gemini ? "gemini" : "3p"}-${window}`,
+    kind,
+    label: gemini ? (kind === "session" ? "Session" : "Weekly") : `Claude and GPT ${kind}`,
+    windowDurationMins: kind === "session" ? 5 * 60 : 7 * 24 * 60,
+  };
 }
 
 const credits = Effect.fn("CliproxyApi.credits")(function* (call: HubCall) {
@@ -407,6 +444,7 @@ const CODEX_HUB: HubProvider = {
 };
 
 const GROK_CLI_VERSION = "1.0.77";
+const DEVIN_CLIENT_VERSION = "3000.15.14";
 
 // Keyed by the auth-files `provider`; accounts of any other provider are skipped.
 const HUB_PROVIDERS = new Map<string, HubProvider | QuotaProvider>([
@@ -439,6 +477,96 @@ const HUB_PROVIDERS = new Map<string, HubProvider | QuotaProvider>([
         ],
         ["monthly", { id: "go_monthly", kind: "monthly", label: "Go monthly" }],
       ]),
+    },
+  ],
+  [
+    "meta",
+    {
+      driver: ProviderDriverKind.make("muse"),
+      windows: new Map<string, QuotaWindow>([
+        ["session", { id: "session", kind: "session", label: "Session" }],
+        [
+          "weekly",
+          { id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 7 * 24 * 60 },
+        ],
+      ]),
+    },
+  ],
+  [
+    "antigravity",
+    {
+      driver: ANTIGRAVITY_DRIVER,
+      header: () => ({
+        Authorization: "Bearer $TOKEN$",
+        "Content-Type": "application/json",
+        "User-Agent": "antigravity/hub/2.23.0 darwin/arm64",
+      }),
+      read: Effect.fnUntraced(function* ({ account, call, checkedAt }) {
+        const summary = yield* decodeAntigravityQuota(
+          yield* call(
+            "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+            {
+              project: account.project_id,
+            },
+          ),
+        );
+        const limits = quotaLimits(summary.groups, checkedAt, antigravityWindow);
+        return {
+          ...listedIdentity(account),
+          usageLimits: { ...limits, windows: sortUsageWindows(ANTIGRAVITY_DRIVER, limits.windows) },
+        };
+      }),
+    },
+  ],
+  [
+    "devin",
+    {
+      driver: ProviderDriverKind.make("devin"),
+      header: () => ({
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+      }),
+      read: Effect.fnUntraced(function* ({ account, call, checkedAt }) {
+        const usage = yield* decodeDevinUsage(
+          yield* call(
+            "https://server.codeium.com/exa.seat_management_pb.SeatManagementService/GetUserStatus",
+            {
+              metadata: {
+                ideName: "chisel",
+                ideVersion: DEVIN_CLIENT_VERSION,
+                apiKey: "$TOKEN$",
+                locale: "en",
+                os: "darwin",
+                extensionVersion: DEVIN_CLIENT_VERSION,
+                clientName: "chisel",
+              },
+            },
+          ),
+        );
+        const plan = usage.userStatus.planStatus;
+        const windows: ServerProviderUsageWindow[] = [];
+        for (const id of ["daily", "weekly"] as const) {
+          const remaining = plan[`${id}QuotaRemainingPercent`];
+          const reset = plan[`${id}QuotaResetAtUnix`];
+          if (remaining === undefined || reset === undefined) continue;
+          windows.push({
+            id,
+            kind: id === "weekly" ? "weekly" : "other",
+            label: id === "weekly" ? "Weekly" : "Daily",
+            windowDurationMins: id === "weekly" ? 7 * 24 * 60 : 24 * 60,
+            usedPercent: 100 - remaining,
+            resetsAt: DateTime.formatIso(DateTime.makeUnsafe(Number(reset) * 1000)),
+          });
+        }
+        return {
+          ...listedIdentity(account),
+          plan: plan.planInfo?.planName?.trim() || undefined,
+          usageLimits:
+            windows.length > 0
+              ? makeUsageLimits({ checkedAt, windows })
+              : makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" }),
+        };
+      }),
     },
   ],
   [
@@ -610,7 +738,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
     return {
       ...listedIdentity(account),
       plan: quota.subscription.plan.trim() || undefined,
-      usageLimits: quotaLimits(quota.groups, provider.windows, checkedAt),
+      usageLimits: quotaLimits(quota.groups, checkedAt, (_, name) => provider.windows.get(name)),
     };
   });
 
@@ -668,8 +796,10 @@ export const makeCliproxyApi = Effect.gen(function* () {
       const provider = HUB_PROVIDERS.get(account.provider);
       if (
         !provider ||
+        (account.provider === "antigravity" && !account.project_id) ||
         ("windows" in provider &&
-          (!account.supports_quota || account.quota_provider !== account.provider))
+          (!account.supports_quota ||
+            (account.quota_provider !== undefined && account.quota_provider !== account.provider)))
       ) {
         if (account.provider.trim()) unreadProviders.add(account.provider.trim());
         return [];
