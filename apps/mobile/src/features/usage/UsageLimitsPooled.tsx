@@ -2,7 +2,6 @@ import { usageLimitsShowUsedAtom } from "../../state/preferences";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { EnvironmentId } from "@t3tools/contracts";
-import { providerClients } from "@t3tools/client-runtime/provider-clients";
 import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/provider-instance-display";
 import {
   collectHttpQuotaSources,
@@ -12,6 +11,7 @@ import {
   paceRemainingPercent,
   remainingPercent,
   usageLimitDisplayPercent,
+  usageLimitProviderLabel,
   type LimitAccount,
   type LimitPoolWindow,
 } from "@t3tools/shared/usageLimits";
@@ -48,7 +48,7 @@ const PACE_LABEL = {
 
 function accountName(account: LimitAccount, resolve: MessageResolver) {
   if (account.displayName) return account.displayName;
-  if (!account.email) return providerClients.get(account.driver)?.label ?? account.driver;
+  if (!account.email) return usageLimitProviderLabel(account.driver);
   return (
     emailInitials(account.email) || resolve(msg({ context: "fallback account name" })`Account`)
   );
@@ -604,7 +604,7 @@ export function UsageLimitsSection({
       {pools.map((pool) => {
         const windows = displayLimitWindows(pool);
         const single = pool.accounts.length === 1 ? pool.accounts[0] : undefined;
-        const provider = providerClients.get(pool.driver)?.label ?? pool.driver;
+        const provider = usageLimitProviderLabel(pool.driver);
         const account = single && accountName(single, m);
         const count = single?.limits.resetCredits?.availableCount ?? 0;
         const credits =
@@ -635,8 +635,7 @@ export function UsageLimitsSection({
         );
         const rows = windows.map((window) => ({
           window,
-          details:
-            pool.driver === "cursor" ? cursorUsageWindowDetails(window.id, pool, m) : undefined,
+          details: cursorUsageWindowDetails(window.id, pool, m),
         }));
         const inlineHeading = rows.length === 1 && rows[0]?.details?.label === null;
         return (
@@ -764,9 +763,7 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
               <View className="flex-row items-center gap-2">
                 <ProviderIcon provider={account.driver} size={24} />
                 <Text className="flex-1 text-xl font-t3-bold text-foreground">
-                  {account.displayName ??
-                    providerClients.get(account.driver)?.label ??
-                    account.driver}
+                  {account.displayName ?? usageLimitProviderLabel(account.driver)}
                 </Text>
               </View>
               {account.email ? (

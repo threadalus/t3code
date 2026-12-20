@@ -201,6 +201,19 @@ export function usesChatGptSharing(provider: ServerProvider | null | undefined):
   return provider?.auth.status === "authenticated" && provider.auth.subscriptionSharing === true;
 }
 
+const HUB_QUOTA_LABELS = new Map([
+  ["hub-cursor", "Cursor"],
+  ["devin", "Devin"],
+]);
+
+export function usageLimitProviderLabel(driver: ServerProvider["driver"]): string {
+  return HUB_QUOTA_LABELS.get(driver) ?? PROVIDER_DISPLAY_NAMES[driver] ?? driver;
+}
+
+function usesCursorWindows(driver: ServerProvider["driver"]) {
+  return driver === "cursor" || driver === "hub-cursor";
+}
+
 export const CURSOR_USAGE_WINDOWS = [
   {
     id: "totalPercentUsed",
@@ -220,6 +233,7 @@ export const CURSOR_USAGE_WINDOWS = [
 ] as const;
 
 export function cursorUsageWindowDetails(id: string, pool: LimitPool) {
+  if (!usesCursorWindows(pool.driver)) return undefined;
   const details = CURSOR_USAGE_WINDOWS.find((window) => window.id === id);
   return details &&
     ((pool.windows.length === 1 && id === "totalPercentUsed") || hasDuplicateCursorTotal(pool))
@@ -336,7 +350,11 @@ function accountKeyResolver(reports: Iterable<AccountReport>) {
   };
 }
 
-const hubAccountName = (account: { readonly id: string }) => account.id.replace(/\.json$/i, "");
+function hubAccountName({ id, driver }: UsageLimitSourceAccount) {
+  const name = id.replace(/\.json$/i, "");
+  const label = HUB_QUOTA_LABELS.get(driver);
+  return label && (name === driver || name === label.toLowerCase()) ? label : name;
+}
 
 function limitAccountKeyResolver(presentations: LimitPresentations) {
   return accountKeyResolver(
@@ -645,7 +663,7 @@ function hasDuplicateCursorTotal(pool: LimitPool): boolean {
 }
 
 export function displayLimitWindows(pool: LimitPool) {
-  if (pool.driver !== "cursor") return pool.windows;
+  if (!usesCursorWindows(pool.driver)) return pool.windows;
   const hasAuto = pool.windows.some((window) => window.id === "autoPercentUsed");
   const hasApi = pool.windows.some((window) => window.id === "apiPercentUsed");
   const hideTotal = (hasAuto && hasApi) || hasDuplicateCursorTotal(pool);

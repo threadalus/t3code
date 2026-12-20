@@ -1,5 +1,4 @@
 import { useAtomValue } from "@effect/atom-react";
-import { providerClients } from "@t3tools/client-runtime/provider-clients";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { resetCreditFailureText } from "@t3tools/client-runtime/state/usage";
 import {
@@ -15,6 +14,7 @@ import {
   paceRemainingPercent,
   remainingPercent,
   usageLimitDisplayPercent,
+  usageLimitProviderLabel,
   type ResetCreditChoice,
 } from "@t3tools/shared/usageLimits";
 import { resetCreditChoices } from "@t3tools/shared/usageLimitsCopy";
@@ -207,7 +207,7 @@ export function UsageAccountScreen() {
         <>
           <View layout={{ gap: 8 }}>
             <Text fontSize={20} fontWeight="bold" color={theme.foreground}>
-              {account.displayName ?? providerClients.get(account.driver)?.label ?? account.driver}
+              {account.displayName ?? usageLimitProviderLabel(account.driver)}
             </Text>
             {account.email ? (
               <Pressable

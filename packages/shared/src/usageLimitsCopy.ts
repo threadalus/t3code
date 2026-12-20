@@ -16,6 +16,7 @@ import {
   type ResetCreditChoice,
   resetCountdown,
   unshownFailedHubAccounts,
+  usageLimitProviderLabel,
 } from "./usageLimits.ts";
 
 const MINUTE = 60_000;
@@ -97,24 +98,23 @@ export function collectLimitNotices(
         continue;
       }
       const notice = limits ? limitsNotice(limits, resolve) : null;
-      const name = provider.displayName?.trim() || String(provider.driver);
+      const name = provider.displayName?.trim() || usageLimitProviderLabel(provider.driver);
       if (notice) notices.add(`${label(environmentLabel, name)}: ${notice}`);
     }
     for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
       if (source.error) {
         notices.add(`${label(environmentLabel, source.label)}: ${source.error}`);
-      } else if (source.accounts.length === 0 && source.unreadProviders?.length) {
-        notices.add(
-          resolve(
-            msg`${{ source: label(environmentLabel, source.label) }}: No Codex, Claude, or Grok accounts. Skipped ${{ providers: source.unreadProviders.join(", ") }}.`,
-          ),
-        );
       } else if (
         (source.kind === "http" ? (source.quotaAccounts?.length ?? 0) : source.accounts.length) ===
         0
       ) {
+        const empty = resolve(
+          msg`${{ source: label(environmentLabel, source.label) }}: No accounts reported.`,
+        );
         notices.add(
-          resolve(msg`${{ source: label(environmentLabel, source.label) }}: No accounts reported.`),
+          source.unreadProviders?.length
+            ? `${empty} ${resolve(msg`Skipped ${{ providers: source.unreadProviders.join(", ") }}.`)}`
+            : empty,
         );
       }
       for (const account of source.accounts) {
