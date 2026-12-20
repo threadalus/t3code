@@ -38,13 +38,16 @@ const credit = (id: string, expires_at = "2099-01-01T00:00:00Z") => ({
 });
 const RequestBody = Schema.Struct({
   auth_index: Schema.String,
+  provider: Schema.optional(Schema.String),
   method: Schema.optional(Schema.String),
   url: Schema.optional(Schema.String),
   header: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   data: Schema.optional(Schema.String),
 });
 type RequestBody = typeof RequestBody.Type;
-const decodeRequest = Schema.decodeUnknownSync(Schema.fromJsonString(RequestBody));
+const decodeRequest = Schema.decodeUnknownSync(Schema.fromJsonString(RequestBody), {
+  onExcessProperty: "error",
+});
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 function fixture(
@@ -53,12 +56,15 @@ function fixture(
       id: string;
       auth_index: string;
       provider: string;
+      supports_quota?: boolean;
+      quota_provider?: string;
       email?: string;
       disabled?: boolean;
       project_id?: string;
       id_token?: { chatgpt_account_id: string; plan_type?: string; chatgpt_plan_type?: string };
     }>;
     upstream?: (request: RequestBody) => { status: number; body: unknown; delayMs?: number };
+    quota?: (request: RequestBody) => Response;
     cooldownStatus?: number;
     models?: (name: string) => Response;
   } = {},
@@ -89,6 +95,10 @@ function fixture(
           request,
           Response.json({}, { status: options.cooldownStatus ?? 200 }),
         );
+      if (path.endsWith("/quota/fetch")) {
+        expect(request.method).toBe("POST");
+        return HttpClientResponse.fromWeb(request, options.quota!(body!));
+      }
       expect(path).toMatch(/\/v0\/management\/api-call$/);
       expect(body?.header?.Authorization).toBe("Bearer $TOKEN$");
       const upstream = options.upstream?.(body!) ?? {
@@ -150,6 +160,223 @@ describe("CLIProxyAPI hub failures", () => {
       yield* Effect.flip(api.readAccounts(config));
       expect(redirectModes).toEqual(["error"]);
     }),
+  );
+});
+
+const cursor = {
+  id: "cursor.json",
+  auth_index: "c",
+  provider: "cursor",
+  supports_quota: true,
+  quota_provider: "cursor",
+  email: "shared@example.com",
+};
+const go = {
+  id: "go.json",
+  auth_index: "g",
+  provider: "opencode-go",
+  supports_quota: true,
+  quota_provider: "opencode-go",
+};
+
+describe("CLIProxyAPI quota fetch", () => {
+  it.effect("reads one quota per advertised account and keeps Cursor separate from xAI", () =>
+    Effect.gen(function* () {
+      const resetTime = "2027-01-01T00:00:00Z";
+      const resetsAt = "2027-01-01T00:00:00.000Z";
+      const test = fixture({
+        accounts: [
+          cursor,
+          go,
+          { ...cursor, id: "xai.json", auth_index: "x", provider: "xai", quota_provider: "xai" },
+        ],
+        models: (name) =>
+          Response.json({ models: [{ id: name === cursor.id ? "auto" : "other" }] }),
+        upstream: () => ({ status: 200, body: { config: { creditUsagePercent: 42 } } }),
+        quota: ({ provider }) =>
+          provider === "cursor"
+            ? Response.json({
+                subscription: { plan: "Pro" },
+                groups: [
+                  {
+                    displayName: "Cursor",
+                    buckets: [
+                      { window: "Cursor Models", remainingFraction: 0.625, resetTime },
+                      { window: "Other Models", remainingFraction: 0, resetTime },
+                      { window: "Total", remainingFraction: 0.25, resetTime },
+                      { window: "Grok Bot", remainingFraction: 0.5, resetTime },
+                    ],
+                  },
+                ],
+              })
+            : Response.json({
+                subscription: { plan: "Go" },
+                groups: [
+                  {
+                    displayName: "OpenCode Go",
+                    buckets: [
+                      {
+                        window: "rolling",
+                        remainingFraction: 1,
+                        resetTime: "2026-12-20T18:00:00+11:00",
+                      },
+                      {
+                        window: "weekly",
+                        remainingFraction: 0.375,
+                        resetTime: "2026-12-25T00:00:00Z",
+                      },
+                      { window: "monthly", remainingFraction: 0.75, resetTime },
+                    ],
+                  },
+                ],
+              }),
+      });
+      const { accounts: result, unreadProviders } = yield* (yield* test.api).readAccounts(config);
+      expect(unreadProviders).toEqual([]);
+      expect(result).toMatchObject([
+        {
+          id: "cursor.json",
+          driver: "hub-cursor",
+          email: cursor.email,
+          plan: "Pro",
+          models: ["auto"],
+          usageLimits: {
+            windows: [
+              {
+                id: "apiPercentUsed",
+                kind: "monthly",
+                label: "Other Models",
+                usedPercent: 100,
+                resetsAt,
+              },
+              {
+                id: "autoPercentUsed",
+                kind: "monthly",
+                label: "Cursor Models",
+                usedPercent: 37.5,
+                resetsAt,
+              },
+              {
+                id: "totalPercentUsed",
+                kind: "monthly",
+                label: "Overall",
+                usedPercent: 75,
+                resetsAt,
+              },
+            ],
+          },
+        },
+        {
+          id: "go.json",
+          driver: "opencode",
+          plan: "Go",
+          models: ["other"],
+          usageLimits: {
+            windows: [
+              {
+                id: "go_rolling",
+                kind: "session",
+                label: "Go session",
+                usedPercent: 0,
+                resetsAt: "2026-12-20T07:00:00.000Z",
+                windowDurationMins: 300,
+              },
+              {
+                id: "go_weekly",
+                kind: "weekly",
+                label: "Go weekly",
+                usedPercent: 62.5,
+                resetsAt: "2026-12-25T00:00:00.000Z",
+                windowDurationMins: 10080,
+              },
+              { id: "go_monthly", kind: "monthly", label: "Go monthly", usedPercent: 25, resetsAt },
+            ],
+          },
+        },
+        {
+          driver: "cursor",
+          email: cursor.email,
+          usageLimits: { windows: [{ id: "subscription", usedPercent: 42 }] },
+        },
+      ]);
+      const calls = test.requests.filter(({ path }) => path === "/v0/management/quota/fetch");
+      expect(calls.map(({ body }) => body)).toEqual(
+        expect.arrayContaining([
+          { auth_index: "c", provider: "cursor" },
+          { auth_index: "g", provider: "opencode-go" },
+        ]),
+      );
+      expect(test.requests).toHaveLength(7);
+    }),
+  );
+
+  it.effect("leaves unadvertised, mismatched and disabled accounts alone", () =>
+    Effect.gen(function* () {
+      const test = fixture({
+        accounts: [
+          { id: "old.json", auth_index: "o", provider: "cursor" },
+          { ...go, supports_quota: false },
+          { ...cursor, quota_provider: "opencode-go" },
+          { ...cursor, id: "disabled.json", auth_index: "d", disabled: true },
+        ],
+      });
+      expect(yield* (yield* test.api).readAccounts(config)).toEqual({
+        accounts: [],
+        unreadProviders: ["cursor", "opencode-go"],
+      });
+      expect(test.requests).toEqual([{ path: "/v0/management/auth-files" }]);
+    }),
+  );
+
+  it.effect.each([
+    { window: "Total", resetTime: "2027-01-01T00:00:00Z" },
+    { window: "Total", remainingFraction: -0.1, resetTime: "2027-01-01T00:00:00Z" },
+    { window: "Total", remainingFraction: 1.1, resetTime: "2027-01-01T00:00:00Z" },
+    { window: "Total", remainingFraction: 0.5, resetTime: "2027-02-29T00:00:00Z" },
+    { window: "Grok Bot", remainingFraction: 0.5, resetTime: "2027-01-01T00:00:00Z" },
+  ])("reports an unusable quota as a failed probe: %j", (bucket) =>
+    Effect.gen(function* () {
+      const test = fixture({
+        accounts: [cursor],
+        quota: () =>
+          Response.json({
+            subscription: { plan: "Pro" },
+            groups: [{ displayName: "Cursor", buckets: [bucket] }],
+          }),
+      });
+      const { accounts: result } = yield* (yield* test.api).readAccounts(config);
+      expect(result).toMatchObject([
+        {
+          id: cursor.id,
+          email: cursor.email,
+          usageLimits: { windows: [], unavailable: { reason: "probeFailed" } },
+        },
+      ]);
+    }),
+  );
+
+  it.effect(
+    "distinguishes unsupported quotas from transient failures without exposing the body",
+    () =>
+      Effect.gen(function* () {
+        const test = fixture({
+          accounts: [cursor, go],
+          models: () => Response.json({ models: [{ id: "test-model" }] }),
+          quota: ({ auth_index }) =>
+            Response.json({ error: "do-not-publish" }, { status: auth_index === "c" ? 503 : 501 }),
+        });
+        const { accounts: result } = yield* (yield* test.api).readAccounts(config);
+        expect(result).toMatchObject([
+          {
+            id: cursor.id,
+            email: cursor.email,
+            models: ["test-model"],
+            usageLimits: { unavailable: { reason: "probeFailed" } },
+          },
+          { id: go.id, usageLimits: { unavailable: { reason: "unsupported" } } },
+        ]);
+        expect(encodeJson(result)).not.toContain("do-not-publish");
+      }),
   );
 });
 

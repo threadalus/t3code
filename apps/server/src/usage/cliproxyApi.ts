@@ -1,4 +1,6 @@
 import {
+  ForwardCompatibleArray,
+  ForwardCompatibleOptional,
   ProviderDriverKind,
   UsageLimitSourceError,
   type ProviderConsumeResetCreditResult,
@@ -6,6 +8,7 @@ import {
   type UsageLimitSourceAccount,
   type UsageLimitSourceConfig,
 } from "@t3tools/contracts";
+import { CURSOR_USAGE_WINDOWS } from "@t3tools/shared/usageLimits";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Digest from "effect/crypto/Digest";
@@ -42,6 +45,8 @@ const AuthFile = Schema.Struct({
   id: Schema.String,
   auth_index: Schema.String,
   provider: Schema.String,
+  supports_quota: ForwardCompatibleOptional(Schema.Boolean),
+  quota_provider: ForwardCompatibleOptional(Schema.String),
   email: Schema.optional(Schema.String),
   disabled: Schema.optional(Schema.Boolean),
   id_token: Schema.optional(
@@ -58,6 +63,25 @@ const AuthFileModels = Schema.Struct({
 });
 const ApiResponse = Schema.Struct({ status_code: Schema.Number, body: Schema.String });
 const isResetDelay = Schema.is(Schema.Int.check(Schema.isGreaterThan(0)));
+const QuotaGroups = Schema.Array(
+  Schema.Struct({
+    displayName: Schema.String,
+    buckets: ForwardCompatibleArray(
+      Schema.Struct({
+        window: Schema.String,
+        remainingFraction: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 })),
+        resetTime: Schema.String,
+      }),
+    ),
+  }),
+);
+const decodeQuota = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    subscription: Schema.Struct({ plan: Schema.String }),
+    groups: QuotaGroups,
+  }),
+);
+const UNSUPPORTED_QUOTA = Symbol("unsupportedQuota");
 const CodexWindow = Schema.Struct({
   used_percent: Schema.Number,
   reset_at: Schema.optional(Schema.NullOr(Schema.Number)),
@@ -250,6 +274,11 @@ type HubCall = (
   data?: unknown,
 ) => Effect.Effect<string, UsageLimitSourceError | Schema.SchemaError>;
 type HubReading = Omit<UsageLimitSourceAccount, "id" | "driver">;
+type QuotaWindow = Pick<ServerProviderUsageWindow, "id" | "label" | "kind" | "windowDurationMins">;
+interface QuotaProvider {
+  readonly driver: ProviderDriverKind;
+  readonly windows: ReadonlyMap<string, QuotaWindow>;
+}
 interface HubProvider {
   readonly driver: ProviderDriverKind;
   readonly header: (account: AuthFile) => Record<string, string>;
@@ -266,6 +295,30 @@ const listedIdentity = (account: AuthFile) => ({
     ? { workspaceId: account.id_token.chatgpt_account_id.trim() }
     : {}),
 });
+
+function quotaLimits(
+  groups: typeof QuotaGroups.Type,
+  definitions: QuotaProvider["windows"],
+  checkedAt: string,
+) {
+  const windows = new Map<string, ServerProviderUsageWindow>();
+  for (const group of groups) {
+    for (const bucket of group.buckets) {
+      const window = definitions.get(bucket.window);
+      if (!window) continue;
+      const reset = parsePeriodBoundary(bucket.resetTime);
+      if (!Number.isFinite(reset)) continue;
+      windows.set(window.id, {
+        ...window,
+        usedPercent: 100 - bucket.remainingFraction * 100,
+        resetsAt: DateTime.formatIso(DateTime.makeUnsafe(reset)),
+      });
+    }
+  }
+  return windows.size > 0
+    ? makeUsageLimits({ checkedAt, windows: windows.values() })
+    : makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" });
+}
 
 const credits = Effect.fn("CliproxyApi.credits")(function* (call: HubCall) {
   const response = yield* decodeCreditList(yield* call(CREDIT_URL));
@@ -356,8 +409,38 @@ const CODEX_HUB: HubProvider = {
 const GROK_CLI_VERSION = "1.0.77";
 
 // Keyed by the auth-files `provider`; accounts of any other provider are skipped.
-const HUB_PROVIDERS = new Map<string, HubProvider>([
+const HUB_PROVIDERS = new Map<string, HubProvider | QuotaProvider>([
   ["codex", CODEX_HUB],
+  [
+    "cursor",
+    {
+      // The native cursor driver and xAI logins share the Grok Build pool.
+      driver: ProviderDriverKind.make("hub-cursor"),
+      windows: new Map<string, QuotaWindow>(
+        CURSOR_USAGE_WINDOWS.map(({ id, label }) => [
+          id === "totalPercentUsed" ? "Total" : label,
+          { id, label, kind: "monthly" },
+        ]),
+      ),
+    },
+  ],
+  [
+    "opencode-go",
+    {
+      driver: ProviderDriverKind.make("opencode"),
+      windows: new Map<string, QuotaWindow>([
+        [
+          "rolling",
+          { id: "go_rolling", kind: "session", label: "Go session", windowDurationMins: 5 * 60 },
+        ],
+        [
+          "weekly",
+          { id: "go_weekly", kind: "weekly", label: "Go weekly", windowDurationMins: 7 * 24 * 60 },
+        ],
+        ["monthly", { id: "go_monthly", kind: "monthly", label: "Go monthly" }],
+      ]),
+    },
+  ],
   [
     "claude",
     {
@@ -449,6 +532,13 @@ export const makeCliproxyApi = Effect.gen(function* () {
       .pipe(
         Effect.flatMap(HttpClientResponse.filterStatusOk),
         Effect.flatMap((response) => response.json),
+        Effect.catchIf(
+          (error) =>
+            path === "quota/fetch" &&
+            error.reason._tag === "StatusCodeError" &&
+            error.reason.response.status === 501,
+          () => Effect.succeed(UNSUPPORTED_QUOTA),
+        ),
         Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
         Effect.timeout("15 seconds"),
         Effect.mapError(
@@ -500,14 +590,45 @@ export const makeCliproxyApi = Effect.gen(function* () {
     return response.body;
   });
 
+  const fetchQuota = Effect.fn("CliproxyApi.fetchQuota")(function* (
+    hub: CliproxyHub,
+    account: AuthFile,
+    provider: QuotaProvider,
+    checkedAt: string,
+  ) {
+    const raw = yield* management(hub, "quota/fetch", {
+      auth_index: account.auth_index,
+      provider: account.provider,
+    });
+    if (raw === UNSUPPORTED_QUOTA) {
+      return {
+        ...listedIdentity(account),
+        usageLimits: makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" }),
+      };
+    }
+    const quota = yield* decodeQuota(raw);
+    return {
+      ...listedIdentity(account),
+      plan: quota.subscription.plan.trim() || undefined,
+      usageLimits: quotaLimits(quota.groups, provider.windows, checkedAt),
+    };
+  });
+
   const readAccount = Effect.fn("CliproxyApi.readAccount")(function* (
     hub: CliproxyHub,
     account: AuthFile,
-    provider: HubProvider,
+    provider: HubProvider | QuotaProvider,
   ) {
     const checkedAt = DateTime.formatIso(yield* DateTime.now);
-    const call: HubCall = (url, data) => apiCall(hub, account, provider.header(account), url, data);
-    const reading = yield* provider.read({ account, call, checkedAt }).pipe(
+    const probe =
+      "windows" in provider
+        ? fetchQuota(hub, account, provider, checkedAt)
+        : provider.read({
+            account,
+            checkedAt,
+            call: (url, data) => apiCall(hub, account, provider.header(account), url, data),
+          });
+    const reading = yield* probe.pipe(
       Effect.catch((error) =>
         Effect.succeed({
           ...listedIdentity(account),
@@ -541,19 +662,20 @@ export const makeCliproxyApi = Effect.gen(function* () {
           : new UsageLimitSourceError({ detail: "The hub could not list accounts." }),
       ),
     );
+    const unreadProviders = new Set<string>();
     const readable = accounts.flatMap((account) => {
+      if (account.disabled) return [];
       const provider = HUB_PROVIDERS.get(account.provider);
-      return provider && !account.disabled ? [{ account, provider }] : [];
+      if (
+        !provider ||
+        ("windows" in provider &&
+          (!account.supports_quota || account.quota_provider !== account.provider))
+      ) {
+        if (account.provider.trim()) unreadProviders.add(account.provider.trim());
+        return [];
+      }
+      return [{ account, provider }];
     });
-    const unreadProviders = [
-      ...new Set(
-        accounts.flatMap((account) =>
-          account.disabled || HUB_PROVIDERS.has(account.provider) || !account.provider.trim()
-            ? []
-            : [account.provider.trim()],
-        ),
-      ),
-    ].toSorted();
     // Model lists are optional, so their lookups run apart from the quota reads and stop at one
     // short deadline; a slow lookup must not push a refresh past its budget.
     const [readings, models] = yield* Effect.all(
@@ -578,7 +700,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
         const listed = models[index];
         return listed && Option.isSome(listed) ? { ...reading, models: listed.value } : reading;
       }),
-      unreadProviders,
+      unreadProviders: [...unreadProviders].toSorted(),
     };
   });
 
