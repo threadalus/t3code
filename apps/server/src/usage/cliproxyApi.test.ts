@@ -331,6 +331,24 @@ describe("CLIProxyAPI quota fetch", () => {
     }),
   );
 
+  it.effect("keeps a measured Muse allowance without a reported tier or reset", () =>
+    Effect.gen(function* () {
+      const test = fixture({
+        accounts: [{ id: "meta.json", auth_index: "m", provider: "meta", supports_quota: true }],
+        quota: () =>
+          Response.json({
+            groups: [
+              { displayName: "Muse", buckets: [{ window: "session", remainingFraction: 0.75 }] },
+            ],
+          }),
+      });
+      const { accounts: result } = yield* (yield* test.api).readAccounts(config);
+      expect(result[0]?.usageLimits.windows).toMatchObject([{ id: "session", usedPercent: 25 }]);
+      expect(result[0]?.usageLimits.windows[0]?.resetsAt).toBeUndefined();
+      expect(result[0]?.plan).toBeUndefined();
+    }),
+  );
+
   it.effect("reads Muse session and weekly usage only through the advertised meta quota", () =>
     Effect.gen(function* () {
       const test = fixture({

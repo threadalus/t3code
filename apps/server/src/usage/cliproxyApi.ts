@@ -72,14 +72,14 @@ const QuotaGroups = Schema.Array(
       Schema.Struct({
         window: Schema.String,
         remainingFraction: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 })),
-        resetTime: Schema.String,
+        resetTime: Schema.optional(Schema.String),
       }),
     ),
   }),
 );
 const decodeQuota = Schema.decodeUnknownEffect(
   Schema.Struct({
-    subscription: Schema.Struct({ plan: Schema.String }),
+    subscription: Schema.optional(Schema.Struct({ plan: Schema.optional(Schema.String) })),
     groups: QuotaGroups,
   }),
 );
@@ -328,7 +328,7 @@ function quotaLimits(
     for (const bucket of group.buckets) {
       const window = resolveWindow(group.displayName, bucket.window);
       if (!window) continue;
-      const reset = parsePeriodBoundary(bucket.resetTime);
+      const reset = bucket.resetTime === undefined ? 0 : parsePeriodBoundary(bucket.resetTime);
       if (!Number.isFinite(reset) || reset < 0) continue;
       windows.set(window.id, {
         ...window,
@@ -737,7 +737,7 @@ export const makeCliproxyApi = Effect.gen(function* () {
     const quota = yield* decodeQuota(raw);
     return {
       ...listedIdentity(account),
-      plan: quota.subscription.plan.trim() || undefined,
+      plan: quota.subscription?.plan?.trim() || undefined,
       usageLimits: quotaLimits(quota.groups, checkedAt, (_, name) => provider.windows.get(name)),
     };
   });
